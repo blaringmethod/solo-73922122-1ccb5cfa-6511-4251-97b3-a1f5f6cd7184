@@ -25,6 +25,8 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import images
+
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "ak.db"
 
 
@@ -44,6 +46,12 @@ class NotFound(StoreError):
 
 class Conflict(StoreError):
     status_code = 409
+
+
+class ValidationError(StoreError):
+    """Client input rejected without touching the on-record state."""
+
+    status_code = 422
 
 
 class InvalidCredential(StoreError):
@@ -134,6 +142,25 @@ class Store:
                     changed_qids  TEXT NOT NULL DEFAULT '[]',
                     created_at    TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS masks (
+                    sheet_id   TEXT PRIMARY KEY REFERENCES sheets(sheet_id),
+                    rects      TEXT NOT NULL DEFAULT '[]',
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS mask_events (
+                    event_id      TEXT PRIMARY KEY,
+                    sheet_id      TEXT NOT NULL REFERENCES sheets(sheet_id),
+                    reason        TEXT NOT NULL CHECK (reason IN ('replacement', 'rescan')),
+                    previous_rects TEXT NOT NULL,
+                    rects         TEXT NOT NULL,
+                    changed_qids  TEXT NOT NULL DEFAULT '[]',
+                    created_at    TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_mask_events_sheet
+                    ON mask_events(sheet_id, created_at);
                 """
             )
 
@@ -202,6 +229,10 @@ class Store:
                         "INSERT INTO question_state(sheet_id, qid, fingerprint) VALUES (?,?,?)",
                         (sheet_id, box["qid"], fingerprints[box["qid"]]),
                     )
+                conn.execute(
+                    "INSERT INTO masks(sheet_id, rects, updated_at) VALUES (?, '[]', ?)",
+                    (sheet_id, ts),
+                )
 
     def sheet(self, sheet_id: str) -> sqlite3.Row:
         with self._connect() as conn:
@@ -239,6 +270,7 @@ class Store:
                 "WHERE q.sheet_id=? ORDER BY q.qid",
                 (sheet_id,),
             ).fetchall()
+            masks = self._load_masks(conn, sheet_id)
             conn.commit()
         finally:
             conn.close()
@@ -268,6 +300,7 @@ class Store:
             "submitted_sha256": sheet["current_sha"],
             "created_at": sheet["created_at"],
             "updated_at": sheet["updated_at"],
+            "masks": masks,
             "questions": questions,
             "pending_questions": pending,
             "graded_count": len(questions) - len(pending),
@@ -277,8 +310,43 @@ class Store:
         }
 
     # ---------------------------------------------------------------- grading
-    def issue_credential(self, sheet_id: str, qid: str) -> tuple[str, str, float | None, str | None]:
-        """Issue a credential bound to the current crop of one question."""
+    def render_question_crop(self, sheet_id: str, qid: str) -> dict:
+        """Render the crop a grader actually sees, under the current mask list.
+
+        The image, answer box and mask list are read inside the same lock that
+        serialises every rescan/mask change, so an in-flight crop request can
+        never read a post-mask image together with the pre-mask list (which
+        would leak the newly covered pixels).
+        """
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT q.qid, q.x, q.y, q.w, q.h, s.fingerprint, s.score, s.graded_at "
+                    "FROM questions q JOIN question_state s USING (sheet_id, qid) "
+                    "WHERE q.sheet_id=? AND q.qid=?",
+                    (sheet_id, qid),
+                ).fetchone()
+                if row is None:
+                    raise NotFound("题号不存在")
+                image_blob = conn.execute(
+                    "SELECT current_image FROM sheets WHERE sheet_id=?", (sheet_id,)
+                ).fetchone()["current_image"]
+                masks = self._load_masks(conn, sheet_id)
+            box = {"x": row["x"], "y": row["y"], "w": row["w"], "h": row["h"]}
+            image_obj = images.load_gray_png(image_blob)
+            crop_png = images.crop_png_bytes(image_obj, box, masks)
+            return {
+                "qid": qid,
+                "box": box,
+                "fingerprint": row["fingerprint"],
+                "score": row["score"],
+                "graded_at": row["graded_at"],
+                "masks": masks,
+                "crop_png": crop_png,
+            }
+
+    def issue_credential(self, sheet_id: str, qid: str) -> dict:
+        """Issue a credential bound to the currently visible (masked) crop."""
         with self._lock:
             with self._connect() as conn:
                 row = conn.execute(
@@ -289,6 +357,14 @@ class Store:
                 ).fetchone()
                 if row is None:
                     raise NotFound("题号不存在")
+                box_row = conn.execute(
+                    "SELECT x, y, w, h FROM questions WHERE sheet_id=? AND qid=?",
+                    (sheet_id, qid),
+                ).fetchone()
+                image_blob = conn.execute(
+                    "SELECT current_image FROM sheets WHERE sheet_id=?", (sheet_id,)
+                ).fetchone()["current_image"]
+                masks = self._load_masks(conn, sheet_id)
                 payload = self._credential_payload(sheet_id, qid, row["fingerprint"])
                 credential = f"{payload}|{self._sign(payload)}"
                 conn.execute(
@@ -296,7 +372,17 @@ class Store:
                     "VALUES (?,?,?,?,'active',?)",
                     (credential, sheet_id, qid, row["fingerprint"], now_iso()),
                 )
-                return credential, row["fingerprint"], row["score"], row["graded_at"]
+            box = {"x": box_row["x"], "y": box_row["y"], "w": box_row["w"], "h": box_row["h"]}
+            image_obj = images.load_gray_png(image_blob)
+            crop_png = images.crop_png_bytes(image_obj, box, masks)
+            return {
+                "credential": credential,
+                "fingerprint": row["fingerprint"],
+                "score": row["score"],
+                "graded_at": row["graded_at"],
+                "masks": masks,
+                "crop_png": crop_png,
+            }
 
     def record_score(self, sheet_id: str, qid: str, score: float, credential: str) -> dict:
         if not self.verify_signature(credential):
@@ -398,39 +484,58 @@ class Store:
         return submission_id
 
     def submit_rescan(self, sheet_id: str, image_bytes: bytes,
-                      new_fingerprints: dict[str, str]) -> dict:
-        """Compare per-question crop pixels against the on-record sheet.
+                      new_masks: list[dict] | None = None) -> dict:
+        """Apply a rescan, optionally replacing the mask list in the same act.
 
-        ``new_fingerprints`` must contain one crop hash per registered question.
-        Questions whose hash changed lose their score and credentials; all
-        other questions keep theirs.  Reverting a question to an older image
-        also counts as a change, because the hash is compared with what is
-        currently on record.
+        Only the pixels the grader can actually see are compared: each new
+        fingerprint is the hash of the new image's crop painted black under
+        the *effective* mask list (the supplied one, or the current list when
+        no replacement is requested).  The baseline is the current on-record
+        fingerprint, i.e. the state just before both changes take effect.
+
+        Questions whose visible pixels change lose score and credentials;
+        changes confined to masked pixels produce identical hashes and keep
+        everything.  Mask replacement and the rescan commit atomically, so a
+        failure leaves the previous image, list and scores in place.
         """
         with self._lock:
             with self._connect() as conn:
-                sheet = conn.execute(
-                    "SELECT 1 FROM sheets WHERE sheet_id=?", (sheet_id,)
+                sheet_row = conn.execute(
+                    "SELECT width, height FROM sheets WHERE sheet_id=?", (sheet_id,)
                 ).fetchone()
-                if sheet is None:
+                if sheet_row is None:
                     raise NotFound("卷号不存在")
-                rows = conn.execute(
-                    "SELECT qid, fingerprint FROM question_state "
-                    "WHERE sheet_id=? ORDER BY qid",
+                if new_masks is not None:
+                    new_masks = self._validate_masks(
+                        new_masks, sheet_row["width"], sheet_row["height"])
+                old_masks = self._load_masks(conn, sheet_id)
+                effective_masks = old_masks if new_masks is None else new_masks
+                box_rows = conn.execute(
+                    "SELECT qid, x, y, w, h FROM questions WHERE sheet_id=? ORDER BY qid",
                     (sheet_id,),
                 ).fetchall()
-                known_qids = {row["qid"] for row in rows}
+                state_rows = conn.execute(
+                    "SELECT qid, fingerprint FROM question_state WHERE sheet_id=? ORDER BY qid",
+                    (sheet_id,),
+                ).fetchall()
+                known_qids = {row["qid"] for row in state_rows}
+
+                new_image = images.load_gray_png(image_bytes)
+                new_fingerprints = {
+                    box["qid"]: images.crop_fingerprint(new_image, box, effective_masks)
+                    for box in (dict(r) for r in box_rows)
+                }
                 missing = known_qids - set(new_fingerprints)
                 if missing:
                     raise StoreError(f"补扫图缺少题目: {', '.join(sorted(missing))}")
 
                 changed = [
-                    row["qid"] for row in rows
+                    row["qid"] for row in state_rows
                     if new_fingerprints[row["qid"]] != row["fingerprint"]
                 ]
 
                 ts = now_iso()
-                for row in rows:
+                for row in state_rows:
                     qid = row["qid"]
                     fingerprint = new_fingerprints[qid]
                     if qid in changed:
@@ -455,6 +560,13 @@ class Store:
                     "UPDATE sheets SET current_sha=?, current_image=?, updated_at=? WHERE sheet_id=?",
                     (digest, image_bytes, ts, sheet_id),
                 )
+                if new_masks is not None:
+                    self._write_masks(conn, sheet_id, new_masks, ts)
+                    self._record_mask_event(
+                        conn, sheet_id, reason="rescan",
+                        previous_rects=old_masks, rects=new_masks,
+                        changed_qids=changed, ts=ts,
+                    )
                 submission_id = secrets.token_hex(12)
                 conn.execute(
                     "INSERT INTO submissions(submission_id, sheet_id, image_sha, status, reason, "
@@ -469,6 +581,8 @@ class Store:
                     "changed_questions": changed,
                     "unchanged_questions": sorted(known_qids - set(changed)),
                     "invalidated_questions": changed,
+                    "mask_replaced": new_masks is not None,
+                    "effective_masks": effective_masks,
                     "created_at": ts,
                 }
 
@@ -503,3 +617,175 @@ class Store:
                 (sheet_id,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    # ------------------------------------------------------------------- masks
+    @staticmethod
+    def _validate_masks(rects: list[dict], width: int, height: int) -> list[dict]:
+        """Reject an out-of-bounds or malformed list before any state change.
+
+        Returns a normalised list whose coordinates are plain integers.
+        """
+        if not isinstance(rects, list):
+            raise ValidationError("遮盖清单必须是矩形数组")
+        if len(rects) > 100:
+            raise ValidationError("遮盖矩形最多 100 个")
+        normalised: list[dict] = []
+        for rect in rects:
+            if not isinstance(rect, dict):
+                raise ValidationError("遮盖矩形必须是对象")
+            try:
+                x, y, w, h = (rect[k] for k in ("x", "y", "w", "h"))
+            except KeyError as exc:
+                raise ValidationError("遮盖矩形字段无效，需要整数 x/y/w/h") from exc
+            if any(isinstance(v, bool) for v in (x, y, w, h)):
+                raise ValidationError("遮盖矩形字段无效，x/y/w/h 必须是整数")
+            try:
+                x, y, w, h = int(x), int(y), int(w), int(h)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError("遮盖矩形字段无效，需要整数 x/y/w/h") from exc
+            if x < 0 or y < 0 or w <= 0 or h <= 0:
+                raise ValidationError("遮盖矩形坐标非法：x/y 非负，w/h 为正")
+            if x + w > width or y + h > height:
+                raise ValidationError(
+                    f"遮盖矩形越界：本卷 {width}x{height}，矩形 "
+                    f"x={x}, y={y}, w={w}, h={h}"
+                )
+            normalised.append({"x": x, "y": y, "w": w, "h": h})
+        return normalised
+
+    @staticmethod
+    def _load_masks(conn: sqlite3.Connection, sheet_id: str) -> list[dict]:
+        row = conn.execute(
+            "SELECT rects FROM masks WHERE sheet_id=?", (sheet_id,)
+        ).fetchone()
+        if row is None:  # database created before masking existed
+            return []
+        return json.loads(row["rects"])
+
+    @staticmethod
+    def _write_masks(conn: sqlite3.Connection, sheet_id: str,
+                     rects: list[dict], ts: str) -> None:
+        conn.execute(
+            "INSERT INTO masks(sheet_id, rects, updated_at) VALUES (?,?,?) "
+            "ON CONFLICT(sheet_id) DO UPDATE SET rects=excluded.rects, "
+            "updated_at=excluded.updated_at",
+            (sheet_id, json.dumps(rects), ts),
+        )
+
+    @staticmethod
+    def _record_mask_event(conn: sqlite3.Connection, sheet_id: str, reason: str,
+                           previous_rects: list[dict], rects: list[dict],
+                           changed_qids: list[str], ts: str) -> None:
+        conn.execute(
+            "INSERT INTO mask_events(event_id, sheet_id, reason, previous_rects, rects, "
+            "changed_qids, created_at) VALUES (?,?,?,?,?,?,?)",
+            (secrets.token_hex(12), sheet_id, reason,
+             json.dumps(previous_rects), json.dumps(rects),
+             json.dumps(changed_qids), ts),
+        )
+
+    def get_masks(self, sheet_id: str) -> dict:
+        sheet_row = self.sheet(sheet_id)
+        with self._connect() as conn:
+            rects = self._load_masks(conn, sheet_id)
+            row = conn.execute(
+                "SELECT updated_at FROM masks WHERE sheet_id=?", (sheet_id,)
+            ).fetchone()
+        return {
+            "sheet_id": sheet_id,
+            "masks": rects,
+            "updated_at": row["updated_at"] if row else None,
+            "width": sheet_row["width"],
+            "height": sheet_row["height"],
+        }
+
+    def mask_events(self, sheet_id: str) -> list[dict]:
+        self.sheet(sheet_id)
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM mask_events WHERE sheet_id=? ORDER BY created_at",
+                (sheet_id,),
+            ).fetchall()
+        return [{
+            "event_id": row["event_id"],
+            "reason": row["reason"],
+            "previous_masks": json.loads(row["previous_rects"]),
+            "masks": json.loads(row["rects"]),
+            "changed_questions": json.loads(row["changed_qids"]),
+            "created_at": row["created_at"],
+        } for row in rows]
+
+    def replace_masks(self, sheet_id: str, new_masks: list[dict]) -> dict:
+        """Replace the whole mask list and re-compare visible pixels only.
+
+        The image itself does not change: each question's fingerprint is
+        recomputed from the on-record image under the new list.  Only
+        questions whose visible pixels differ lose score and credentials;
+        changes purely inside the blacked-out region leave the hash, score
+        and credentials untouched.  The whole operation is one transaction, so
+        a validation or persistence failure keeps the previous list and all
+        grading state exactly as they were.
+        """
+        with self._lock:
+            with self._connect() as conn:
+                sheet_row = conn.execute(
+                    "SELECT width, height, current_image FROM sheets WHERE sheet_id=?",
+                    (sheet_id,),
+                ).fetchone()
+                if sheet_row is None:
+                    raise NotFound("卷号不存在")
+                new_masks = self._validate_masks(
+                    new_masks, sheet_row["width"], sheet_row["height"])
+                old_masks = self._load_masks(conn, sheet_id)
+                image_obj = images.load_gray_png(sheet_row["current_image"])
+                box_rows = conn.execute(
+                    "SELECT qid, x, y, w, h FROM questions WHERE sheet_id=? ORDER BY qid",
+                    (sheet_id,),
+                ).fetchall()
+                state_rows = conn.execute(
+                    "SELECT qid, fingerprint FROM question_state WHERE sheet_id=? ORDER BY qid",
+                    (sheet_id,),
+                ).fetchall()
+                new_fingerprints = {
+                    box["qid"]: images.crop_fingerprint(image_obj, box, new_masks)
+                    for box in (dict(r) for r in box_rows)
+                }
+                changed = [
+                    row["qid"] for row in state_rows
+                    if new_fingerprints[row["qid"]] != row["fingerprint"]
+                ]
+                ts = now_iso()
+                for row in state_rows:
+                    qid = row["qid"]
+                    fingerprint = new_fingerprints[qid]
+                    if qid in changed:
+                        conn.execute(
+                            "UPDATE credentials SET status='revoked', revoked_at=? "
+                            "WHERE sheet_id=? AND qid=? AND status IN ('active','used')",
+                            (ts, sheet_id, qid),
+                        )
+                        conn.execute(
+                            "UPDATE question_state SET fingerprint=?, score=NULL, credential=NULL, graded_at=NULL "
+                            "WHERE sheet_id=? AND qid=?",
+                            (fingerprint, sheet_id, qid),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE question_state SET fingerprint=? WHERE sheet_id=? AND qid=?",
+                            (fingerprint, sheet_id, qid),
+                        )
+                self._write_masks(conn, sheet_id, new_masks, ts)
+                self._record_mask_event(
+                    conn, sheet_id, reason="replacement",
+                    previous_rects=old_masks, rects=new_masks,
+                    changed_qids=changed, ts=ts,
+                )
+                return {
+                    "sheet_id": sheet_id,
+                    "status": "replaced",
+                    "previous_masks": old_masks,
+                    "masks": new_masks,
+                    "changed_questions": changed,
+                    "invalidated_questions": changed,
+                    "updated_at": ts,
+                }
